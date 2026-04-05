@@ -7,6 +7,8 @@ Returns paths to downloaded report file(s) for use by analysis_agent and marketi
 import asyncio
 import logging
 import os
+import re
+import time
 import zipfile
 from pathlib import Path
 from typing import Awaitable, Callable, Optional, Tuple
@@ -15,7 +17,7 @@ from typing import Awaitable, Callable, Optional, Tuple
 AGENT_REPORTS_TIMEOUT = 900   # 15 min: login + create 2 reports + download both
 AGENT_LOGIN_TIMEOUT = 180     # 3 min: re-login after browser restart
 AGENT_RESET_TIMEOUT = 90      # 1.5 min: navigate to Marketing page between campaigns
-AGENT_CAMPAIGN_TIMEOUT = 360  # 6 min: create one campaign end-to-end
+AGENT_CAMPAIGN_TIMEOUT = 900  # 15 min: create one campaign end-to-end (increased from 360 to reduce timeouts)
 
 # Campaigns per browser session before restart; override via env for tuning
 MAX_CAMPAIGNS_PER_SESSION = int(os.getenv("MAX_CAMPAIGNS_PER_SESSION", "5"))
@@ -116,13 +118,8 @@ def get_task_description_campaign_for_subtotal_combo(combo: dict) -> str:
     tags_str = ", ".join(str(t) for t in sorted(slot_tags))
 
     # Grid mapping: tag number → (row_name, col_name) for explicit instructions
-    ALL_TAGS = set(range(1, 43))
     _GRID_ROWS = ["Early morning", "Breakfast", "Lunch", "Afternoon", "Dinner", "Late night"]
     _GRID_COLS = ["Mon", "Tue", "Wed", "Thur", "Fri", "Sat", "Sun"]
-    def _tag_to_cell(t: int) -> str:
-        row_idx = (t - 1) // 7
-        col_idx = (t - 1) % 7
-        return f"{_GRID_ROWS[row_idx]}-{_GRID_COLS[col_idx]}"
 
     selected_set = set(slot_tags)
 
@@ -136,20 +133,37 @@ def get_task_description_campaign_for_subtotal_combo(combo: dict) -> str:
             rows.setdefault(row_name, []).append((t, col_name))
         return rows
 
-    # Always: deselect everything first, then select only the needed slots
-    grouped = _group_by_row(selected_set)
-    row_lines = []
-    for row_name, cells in grouped.items():
-        cols = ", ".join(f"{col} (tag {t})" for t, col in cells)
-        row_lines.append(f"  - {row_name} row ({len(cells)} cells): {cols}")
-    grouped_str = "\n".join(row_lines)
-    schedule_instructions = f"""- CRITICAL: Do NOT click any individual grid cells yet.
+    # Always use one consistent approach: deselect ALL via bulk buttons, then select only what's needed.
+    # The "deselect individual cells" approach confuses the browser agent — it can't reliably
+    # distinguish checked vs unchecked cells in a nearly-full grid, leading to toggle loops.
+    grouped_select = _group_by_row(selected_set)
+
+    if len(selected_set) == 42:
+        # All 42 needed — nothing to do, just save
+        schedule_instructions = """- The grid opens with ALL 42 cells selected by default. This is exactly what we want.
+- Do NOT click any cells or any buttons. IMMEDIATELY click "Save"."""
+
+    elif len(selected_set) == 0:
+        # None needed — deselect all via bulk buttons
+        schedule_instructions = """- The grid opens with ALL 42 cells selected by default. We need NONE of them.
+- Click "Weekdays" ONCE to deselect all weekday cells.
+- Click "Weekends" ONCE to deselect all weekend cells.
+- IMMEDIATELY click "Save". Do NOT click any individual cells."""
+
+    else:
+        # Deselect ALL via bulk buttons, then select only what we need
+        select_lines = []
+        for row_name, cells in grouped_select.items():
+            cols = ", ".join(f"{col} (tag {t})" for t, col in cells)
+            select_lines.append(f"  - {row_name} row ({len(cells)} cells): {cols}")
+        select_str = "\n".join(select_lines)
+        schedule_instructions = f"""- CRITICAL: Do NOT click any individual grid cells yet.
 - FIRST click "Weekdays" to DESELECT all weekday slots.
 - THEN click "Weekends" to DESELECT all weekend slots.
 - WAIT UNTIL all slots appear deselected (no checkmarks visible in any cell).
 - VERIFY: Every cell in the grid is empty before proceeding. If any cells still have checkmarks, click "Weekdays" and "Weekends" again to toggle them off.
 - Now SELECT (click to check) the following {len(selected_set)} cells, organized by row. Process ONE ROW AT A TIME:
-{grouped_str}
+{select_str}
 - IMPORTANT: Click each cell exactly ONCE to select it. Do NOT click any cell more than once or it will toggle back off. Do NOT re-click cells you already selected.
 - After selecting all {len(selected_set)} cells above, verify that exactly {len(selected_set)} cells are checked.
 - COUNT the checked cells in each row to verify: {', '.join(f'{row}: {sum(1 for t in selected_set if (t-1)//7 == i)}' for i, row in enumerate(_GRID_ROWS) if sum(1 for t in selected_set if (t-1)//7 == i) > 0)}."""
@@ -157,110 +171,55 @@ def get_task_description_campaign_for_subtotal_combo(combo: dict) -> str:
     return f"""
 ROLE: You are automating campaign creation on DoorDash Merchant Portal. You are already logged in.
 
-HARD RULES (read before every action):
-- Do NOT go to the login page.
-- Do NOT create reports or download anything.
+RULES:
+- Do NOT go to the login page or create/download reports.
 - Do NOT click "Get started" (that is for BOGO, not discount campaigns).
-- Do NOT click "Create promotion" until step 7 explicitly says to.
-- Do NOT click any button not mentioned in the steps below.
-- If a modal does not open after clicking Edit, wait 3 seconds, scroll to make the section visible, then click Edit again ONCE. If it still fails, go to sidebar > Marketing > Run a campaign and restart from step 1.
+- Do NOT click "Create promotion" until step 6 explicitly says to.
+- If a modal fails to open after clicking Edit, wait 3s, scroll to make section visible, click Edit again ONCE.
 
-CAMPAIGN: {campaign_name}
-STORE ID: {store_id}
-STORE NAME: {store_name if store_name else "N/A"}
-MIN SUBTOTAL: ${min_subtotal}
-SCHEDULE TAGS: {tags_str}
+CAMPAIGN: {campaign_name} | STORE: {store_id} ({store_name if store_name else "N/A"}) | SUBTOTAL: ${min_subtotal} | TAGS: {tags_str}
 
 STEP 1 — Open campaign builder:
-- Click "Marketing" in the left sidebar.
-- WAIT UNTIL the Marketing page has fully loaded (look for page content to appear, not just a spinner).
-- Click "Run a campaign".
-- WAIT UNTIL you see campaign type cards on the page. If after 10 seconds you don't see them, scroll down or click "Run a campaign" again.
-- VERIFY: You see campaign type cards on the page.
-- Find "Discount for all customers" card. Click its "Select" button.
-- WAIT UNTIL a right-side panel appears. VERIFY: A right-side panel is visible.
-- Click "Customize your campaign" in that panel.
-- WAIT UNTIL the campaign customization form loads.
+- Click "Marketing" in the left sidebar. Wait for page to load.
+- Click "Run a campaign". Wait for campaign type cards.
+- Find "Discount for all customers" card, click "Select".
+- Click "Customize your campaign" in the right panel. Wait for form to load.
 
 STEP 2 — Select store:
-- Click the Edit (pencil) icon next to "Stores".
-- WAIT UNTIL the Store selection modal is fully open and interactive.
-- VERIFY: Store selection modal is open. If not, wait a moment and click Edit again.
+- Click Edit (pencil) next to "Stores". Wait for modal.
 - Click "Select All" to deselect all stores.
-- WAIT UNTIL all checkboxes are deselected.
-- Type "{store_id}" in the search bar.
-- WAIT UNTIL search results appear.
-- If a store matching "{store_id}" appears in the results, select it.
-- FALLBACK: If NO store appears for "{store_id}" (empty results or "no results found"), clear the search bar and type the store name "{store_name}" instead. WAIT UNTIL search results appear. Select the store matching "{store_name}".
-- Select ONLY one store (the one matching the Store ID or Store Name above).
-- Click "Save".
-- WAIT UNTIL the modal closes and the store selection is saved.
+- Search "{store_id}" in search bar. If found, select it. If NOT found, search "{store_name}" instead.
+- Select ONLY the one matching store. Click "Save".
 
 STEP 3 — Set customer incentive:
-- Scroll the right panel until "Customer incentive" heading is visible.
-- Click the Edit (pencil) icon that is DIRECTLY next to "Customer incentive" text.
-- WAIT UNTIL the incentive modal is fully loaded.
-- VERIFY: Modal title says "Set customer incentive". If not, do NOT proceed — wait 3 seconds, then retry the click once. If still wrong, navigate to sidebar > Marketing > Run a campaign and restart from step 1.
+- Click Edit (pencil) next to "Customer incentive". Wait for modal.
 - Click "15%" radio button.
-- WAIT UNTIL the radio button is selected.
-- Click "Custom" under Minimum subtotal.
-- WAIT UNTIL the custom subtotal input field appears.
-- Click DIRECTLY on the custom subtotal INPUT FIELD (not the "Custom" button) to focus it.
-- Select all text in the field (triple-click or Ctrl+A / Cmd+A).
-- Type: {min_subtotal}
-- WAIT 2 seconds for the field to update.
-- VERIFY the field now displays "{min_subtotal}" or "${min_subtotal}". READ the actual value shown in the input field.
-- If the field is EMPTY or shows a DIFFERENT value (like "$25" which is the default), you MUST fix it:
-  1. Click the input field again to focus it.
-  2. Triple-click to select all existing text.
-  3. Type {min_subtotal} again.
-  4. WAIT 2 seconds and re-verify.
-- Do NOT proceed until the field shows {min_subtotal} or ${min_subtotal}. The default value of $25 is WRONG unless the target is exactly $25.
-- Find "Maximum discount amount" section (three buttons like $5, $7, $10 or similar).
-- Click the LEFTMOST button (smallest value, typically $5 or $2).
-- VERIFY: The leftmost button appears selected/highlighted.
+- Click "Custom" under Minimum subtotal. Click the input field.
+- Select all text (triple-click), type: {min_subtotal}
+- Wait 2s. VERIFY field shows {min_subtotal} or ${min_subtotal}. If it shows $25 or wrong value, clear and retype.
+- Click LEFTMOST button under "Maximum discount amount" (smallest value).
 - Click "Save".
-- WAIT UNTIL the modal closes.
 
 STEP 4 — Set schedule:
-- Click the Edit (pencil) icon next to "Scheduling".
-- WAIT UNTIL the Scheduling modal is fully open with a grid visible.
-- VERIFY: Scheduling modal is open with a grid. If not, wait and retry.
-- Click "Set a custom schedule".
-- WAIT UNTIL the custom schedule grid is visible.
-- Grid layout: 6 rows (Early morning, Breakfast, Lunch, Afternoon, Dinner, Late night) x 7 columns (Mon, Tue, Wed, Thur, Fri, Sat, Sun).
+- Click Edit (pencil) next to "Scheduling". Wait for modal with grid.
+- Click "Set a custom schedule". Wait for grid.
+- Grid: 6 rows (Early morning, Breakfast, Lunch, Afternoon, Dinner, Late night) x 7 cols (Mon-Sun).
 {schedule_instructions}
 - Click "Save".
-- WAIT UNTIL the modal closes and the schedule is saved.
 
-STEP 5 — Verify incentive (MANDATORY safety check):
-- Click Edit (pencil) next to "Customer incentive" again.
-- WAIT UNTIL the modal opens.
-- READ the current Minimum subtotal value displayed in the field. It MUST show {min_subtotal} or ${min_subtotal}.
-- If it shows $25 (the default) or ANY value other than ${min_subtotal}, it is WRONG and you MUST fix it:
-  1. Click "Custom" under Minimum subtotal.
-  2. Click the input field to focus it.
-  3. Triple-click to select all text, then type: {min_subtotal}
-  4. WAIT 2 seconds and verify the field shows {min_subtotal} or ${min_subtotal}.
-- Confirm the leftmost Maximum discount button is selected. If not, click it.
-- Click "Save".
-- WAIT UNTIL the modal closes.
-- VERIFY: The campaign summary/panel should show "orders ${min_subtotal} or more" (NOT $25 unless target is $25). If it shows the wrong value, go back to STEP 5 and fix it.
-
-STEP 6 — Set campaign name:
+STEP 5 — Set campaign name:
 - Click Edit (pencil) next to "Campaign name".
-- WAIT UNTIL the name editing field is visible and editable.
-- Clear ALL existing text in the name field.
-- Type exactly: {campaign_name}
+- Clear all text, type exactly: {campaign_name}
 - Click "Save".
-- WAIT UNTIL the modal closes.
-- VERIFY: The campaign name shows as "{campaign_name}".
 
-STEP 7 — Create the promotion:
-- ONLY now click "Create promotion" at the bottom.
-- WAIT UNTIL you see confirmation that the campaign was created (a success message, toast, or redirect).
+STEP 6 — Final verify and create:
+- BEFORE clicking "Create promotion", read the campaign summary panel:
+  - Confirm it shows "${min_subtotal}" (not $25 unless target is $25). If wrong, click Edit next to "Customer incentive", fix it, Save.
+  - Confirm campaign name shows "{campaign_name}".
+- Click "Create promotion". Wait for success confirmation.
+- IMPORTANT: If you see a message like "The details of this campaign are the same as one of your live campaigns" or any duplication warning, do NOT try to fix it. Just use the done action immediately and say: "{campaign_name}" DUPLICATE for store {store_id}.
 
-DONE: Use the done action. Summarize: campaign "{campaign_name}" created for store {store_id}.
+DONE: Use done action. Say: "{campaign_name}" created for store {store_id}.
 """
 
 
@@ -280,20 +239,42 @@ def _get_llm():
 
 
 def _get_browser(download_dir: Path, keep_alive: bool = False):
-    """Browser with download path set to the given directory. keep_alive=True keeps browser open for reuse."""
+    """
+    Browser with download path set to the given directory.
+    keep_alive=True keeps browser open for reuse.
+
+    Connection priority:
+      1. LOCAL_BROWSER_CDP_URL — Remote headless Chrome via CDP (GCP/cloud deployment)
+      2. Local Chrome executable (macOS laptop)
+      3. Default browser-use browser
+    """
     from browser_use import Browser
 
     downloads_path = str(download_dir.resolve())
+
+    # --- Remote CDP (headless Chrome on GCP VM, Browserless, etc.) ---
+    cdp_url = os.getenv("LOCAL_BROWSER_CDP_URL", "").strip()
+    if cdp_url:
+        logger.info("Connecting to remote Chrome via CDP: %s", cdp_url)
+        return Browser(
+            cdp_url=cdp_url,
+            downloads_path=downloads_path,
+            enable_default_extensions=False,
+            keep_alive=keep_alive,
+        )
+
+    # --- Local Chrome executable (laptop/macOS) ---
     common = dict(
         downloads_path=downloads_path,
         enable_default_extensions=False,
         keep_alive=keep_alive,
     )
-    # Optional: use Chrome executable on macOS for consistent behavior
     if os.name == "posix":
         chrome = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
         if Path(chrome).exists():
             return Browser(executable_path=chrome, **common)
+
+    # --- Default browser-use browser ---
     return Browser(**common)
 
 
@@ -475,17 +456,30 @@ async def run_reports_then_analysis_then_campaign(
     browser = _get_browser(download_dir, keep_alive=True)
     agent = Agent(task=reports_task, llm=llm, browser=browser)
 
-    logger.info("DoorDash (browser-use): Phase 1 — reports (login, create, download); browser will stay open.")
+    logger.info("=" * 70)
+    logger.info("PHASE 1: LOGIN + REPORTS (login, create financial & marketing, download)")
+    logger.info("  Email: %s", email)
+    logger.info("  Date range: %s to %s", start_date, end_date)
+    logger.info("  Download dir: %s", download_dir)
+    logger.info("=" * 70)
+    push_to_slack(
+        f"*Phase 1 started* — Login + Reports\n"
+        f"Email: {email}\n"
+        f"Date range: {start_date} to {end_date}"
+    )
+    phase1_start = time.time()
     try:
         await asyncio.wait_for(agent.run(), timeout=AGENT_REPORTS_TIMEOUT)
-        push_to_slack(f"Login successful for {email}")
+        phase1_elapsed = time.time() - phase1_start
+        logger.info("Phase 1: Login + reports completed in %.0fs", phase1_elapsed)
+        push_to_slack(f"Login successful for {email} ({phase1_elapsed:.0f}s)")
     except asyncio.TimeoutError:
         await _kill_browser(browser)
-        push_to_slack(f"Phase 1 timed out after {AGENT_REPORTS_TIMEOUT}s for {email}")
+        push_to_slack(f"*FAILED* — Phase 1 timed out after {AGENT_REPORTS_TIMEOUT}s for {email}")
         raise RuntimeError(f"Phase 1 (reports) timed out after {AGENT_REPORTS_TIMEOUT}s")
     except Exception as e:
         await _kill_browser(browser)
-        push_to_slack(f"Login failed for {email}: {e}")
+        push_to_slack(f"*FAILED* — Login failed for {email}: {e}")
         raise e
 
     marketing_path, financial_path = _discover_downloads(download_dir)
@@ -524,15 +518,45 @@ async def run_reports_then_analysis_then_campaign(
     if financial_path and marketing_path:
         push_to_slack("Reports downloaded")
 
-    logger.info("DoorDash (browser-use): Pausing browser agent; running analysis callback.")
+    # --- Carry forward campaign statuses from previous run's combined analysis ---
+    # Search sibling run folders (same email prefix) for the latest combined analysis,
+    # not just the current run folder which won't have one yet on a fresh rerun.
+    previous_statuses: dict[str, str] = {}
+    _all_combined: list[Path] = []
+    # Extract the email prefix from the current folder name (everything before the timestamp)
+    _dir_name = download_dir.name  # e.g. "mcd+ffglc_theondemandcompany_com-20260317_135855"
+    # The email prefix is up to and including the last '-' before the 8-digit date
+    _prefix_match = re.match(r"^(.+)-\d{8}_\d{6}$", _dir_name)
+    if _prefix_match:
+        _email_prefix = _prefix_match.group(1)
+        for sibling in download_dir.parent.glob(f"{_email_prefix}-*"):
+            if sibling == download_dir:
+                continue  # skip current run folder
+            _all_combined.extend(sibling.glob("combined_analysis_*.xlsx"))
+    # Also include any in the current folder (e.g. partial re-run within same folder)
+    _all_combined.extend(download_dir.glob("combined_analysis_*.xlsx"))
+    # Sort by parent folder name (contains YYYYMMDD_HHMMSS timestamp) so we pick the latest run
+    old_combined_files = sorted(_all_combined, key=lambda f: f.parent.name, reverse=True)
+    if old_combined_files:
+        logger.info("Found previous combined analysis: %s — reading campaign statuses", old_combined_files[0])
+        previous_statuses = read_campaign_mapping_statuses(old_combined_files[0])
+        if previous_statuses:
+            logger.info("Carried forward %d campaign statuses from previous run", len(previous_statuses))
+
+    logger.info("=" * 70)
+    logger.info("ANALYSIS PHASE: Financial + Marketing analysis, combined report, Google Sheets")
+    logger.info("=" * 70)
+    push_to_slack("*Analysis phase started* — Processing downloaded reports...")
+    analysis_start = time.time()
     combined_path = await analysis_callback(marketing_path, financial_path)
+    analysis_elapsed = time.time() - analysis_start
+    logger.info("Analysis phase completed in %.0fs", analysis_elapsed)
 
     if not combined_path or not Path(combined_path).is_file():
-        logger.warning(
-            "DoorDash (browser-use): No combined_analysis file returned. Set DOORDASH_* credentials and ensure financial/marketing analysis run; campaigns will use fallback env only if set."
-        )
+        logger.warning("No combined_analysis file returned — campaigns will have no slot data")
+        push_to_slack("*Warning:* Combined analysis not created — check financial/marketing report paths")
     else:
-        push_to_slack("Combined analysis formed")
+        push_to_slack(f"Combined analysis created ({analysis_elapsed:.0f}s) — {combined_path}")
 
     combos = []
     use_slots_csv = False
@@ -562,9 +586,16 @@ async def run_reports_then_analysis_then_campaign(
             })
         append_campaign_mappings_to_workbook(Path(combined_path), mappings)
 
+        # Carry forward statuses from previous run's combined analysis into the new workbook
+        if previous_statuses:
+            for camp_name, camp_status in previous_statuses.items():
+                if camp_status in ("Successful", "Skipped (duplicate)"):
+                    update_campaign_mapping_status(Path(combined_path), camp_name, camp_status)
+            logger.info("Applied %d previous statuses to new combined analysis", len(previous_statuses))
+
         # Skip campaigns already marked Successful in the sheet (resume after partial run)
         existing_statuses = read_campaign_mapping_statuses(Path(combined_path))
-        already_done = {name for name, s in existing_statuses.items() if s == "Successful"}
+        already_done = {name for name, s in existing_statuses.items() if s in ("Successful", "Skipped (duplicate)")}
         if already_done:
             before = len(combos)
             combos = [c for c in combos if c.get("campaign_name") not in already_done]
@@ -596,41 +627,59 @@ async def run_reports_then_analysis_then_campaign(
     if combos:
         if ensure_campaigns_executed_csv:
             ensure_campaigns_executed_csv(download_dir)
-        logger.info(
-            "DoorDash (browser-use): Phase 2 — %s campaigns from %s (fresh Agent context per campaign).",
-            len(combos),
-            "slots.csv" if use_slots_csv else "combined_analysis",
+
+        total = len(combos)
+        logger.info("=" * 70)
+        logger.info("PHASE 2: CAMPAIGN CREATION — %s campaigns to create", total)
+        logger.info("Source: %s | Browser restart every %s campaigns", "slots.csv" if use_slots_csv else "combined_analysis", MAX_CAMPAIGNS_PER_SESSION)
+        logger.info("=" * 70)
+        push_to_slack(
+            f"*Phase 2 started* — {total} campaigns to create\n"
+            f"Source: {'slots.csv' if use_slots_csv else 'combined_analysis'} | "
+            f"Timeout: {AGENT_CAMPAIGN_TIMEOUT}s/campaign | Browser restart every {MAX_CAMPAIGNS_PER_SESSION}"
         )
+
+        # Tracking stats
+        phase2_start = time.time()
+        stats = {"successful": 0, "failed": 0, "skipped": 0, "timed_out": 0}
+        campaign_times: list[float] = []
+
         for i, combo in enumerate(combos, 1):
-            # Restart browser every N campaigns to prevent browser memory growth
+            campaign_start = time.time()
+
+            # --- Browser restart every N campaigns ---
             if i > 1 and (i - 1) % MAX_CAMPAIGNS_PER_SESSION == 0:
-                logger.info("Restarting browser after %d campaigns to prevent memory growth", i - 1)
+                logger.info("--- Browser restart after %d campaigns (session limit: %d) ---", i - 1, MAX_CAMPAIGNS_PER_SESSION)
                 await _kill_browser(browser)
                 browser = _get_browser(download_dir, keep_alive=True)
                 relogin_ok = False
-                for relogin_attempt in range(1, 3):  # 2 attempts to re-login
+                for relogin_attempt in range(1, 3):
                     try:
                         login_agent = Agent(task=relogin_task, llm=llm, browser=browser)
                         await asyncio.wait_for(login_agent.run(), timeout=AGENT_LOGIN_TIMEOUT)
-                        push_to_slack(f"Browser restarted after {i - 1} campaigns, re-logged in")
+                        logger.info("--- Re-login successful (attempt %d) ---", relogin_attempt)
                         relogin_ok = True
                         break
                     except asyncio.TimeoutError:
-                        logger.warning("Re-login attempt %d timed out", relogin_attempt)
+                        logger.warning("--- Re-login attempt %d timed out ---", relogin_attempt)
                         await _kill_browser(browser)
                         browser = _get_browser(download_dir, keep_alive=True)
                     except Exception as e:
-                        logger.warning("Re-login attempt %d failed: %s", relogin_attempt, e)
+                        logger.warning("--- Re-login attempt %d failed: %s ---", relogin_attempt, e)
                         await _kill_browser(browser)
                         browser = _get_browser(download_dir, keep_alive=True)
                 if not relogin_ok:
-                    push_to_slack(f"Re-login failed after browser restart at campaign {i}; aborting remaining campaigns")
-                    logger.error("Re-login failed after 2 attempts; stopping campaign loop to avoid running on dead browser")
+                    elapsed = time.time() - phase2_start
+                    push_to_slack(
+                        f"*ABORTED* — Re-login failed at campaign {i}/{total}\n"
+                        f"Completed: {stats['successful']} ok, {stats['failed']} failed, {stats['skipped']} skipped\n"
+                        f"Time elapsed: {elapsed/60:.0f} min"
+                    )
+                    logger.error("Re-login failed after 2 attempts; stopping campaign loop")
                     await _kill_browser(browser)
                     return
 
-            # Fresh Agent for navigation reset — clean LLM context, same browser session
-            # Navigate to a fresh URL first to clear any stale DOM/JS state from previous campaign
+            # --- Navigation reset ---
             nav_to_marketing_task = (
                 "Go to this URL: https://merchant-portal.doordash.com/merchant/marketing "
                 "WAIT UNTIL the page has fully loaded. "
@@ -641,26 +690,60 @@ async def run_reports_then_analysis_then_campaign(
                 reset_agent = Agent(task=nav_to_marketing_task, llm=llm, browser=browser)
                 await asyncio.wait_for(reset_agent.run(), timeout=AGENT_RESET_TIMEOUT)
             except asyncio.TimeoutError:
-                logger.warning("Navigation reset timed out before campaign %s; attempting fallback reset", i)
-                # Fallback: try the sidebar-click method
+                logger.warning("[%d/%d] Nav reset timed out; trying sidebar fallback", i, total)
                 try:
                     fallback_agent = Agent(task=reset_task, llm=llm, browser=browser)
                     await asyncio.wait_for(fallback_agent.run(), timeout=AGENT_RESET_TIMEOUT)
                 except Exception:
-                    logger.warning("Fallback navigation reset also failed before campaign %s", i)
+                    logger.warning("[%d/%d] Sidebar fallback also failed", i, total)
             except Exception as e:
-                logger.warning("Navigation reset failed before campaign %s: %s; continuing", i, e)
+                logger.warning("[%d/%d] Nav reset failed: %s; continuing", i, total, e)
 
+            # --- Health check every 5 campaigns (not on restart boundaries) ---
+            if i > 1 and (i - 1) % MAX_CAMPAIGNS_PER_SESSION != 0 and (i - 1) % 5 == 0:
+                try:
+                    health_agent = Agent(
+                        task="Check if the DoorDash Merchant Portal page is loaded and interactive. "
+                             "Look for sidebar navigation, page content, or any visible UI elements. "
+                             "If the page is blank, showing only a spinner, or unresponsive, say 'PAGE_BLANK'. "
+                             "Otherwise say 'PAGE_OK'. Use the done action.",
+                        llm=llm, browser=browser,
+                    )
+                    health_history = await asyncio.wait_for(health_agent.run(), timeout=30)
+                    health_result = ""
+                    if health_history and hasattr(health_history, "final_result"):
+                        val = health_history.final_result
+                        health_result = str(val() if callable(val) else val) if val is not None else ""
+                    if "PAGE_BLANK" in health_result.upper():
+                        logger.warning("[%d/%d] Health check: page blank — restarting browser", i, total)
+                        await _kill_browser(browser)
+                        browser = _get_browser(download_dir, keep_alive=True)
+                        login_agent = Agent(task=relogin_task, llm=llm, browser=browser)
+                        await asyncio.wait_for(login_agent.run(), timeout=AGENT_LOGIN_TIMEOUT)
+                        push_to_slack(f"Browser auto-restarted (blank page detected) before campaign {i}/{total}")
+                        reset_agent = Agent(task=nav_to_marketing_task, llm=llm, browser=browser)
+                        await asyncio.wait_for(reset_agent.run(), timeout=AGENT_RESET_TIMEOUT)
+                except Exception as health_err:
+                    logger.debug("Health check error (non-fatal): %s", health_err)
+
+            # --- Campaign details ---
             campaign_name = str(combo.get("campaign_name", ""))
             store_id = str(combo.get("store_id", ""))
             min_subtotal = str(combo.get("min_subtotal", "10"))
-            if combo.get("day") and combo.get("slot"):
-                detail = f"store {store_id}, {combo.get('day')}, {combo.get('slot')}, min_subtotal ${min_subtotal}"
-            else:
-                detail = f"store {store_id}, min_subtotal ${min_subtotal}"
-            push_to_slack(f"{campaign_name} setup in progress — {detail}")
+            slot_count = len(combo.get("slot_tags", []))
 
-            # Fresh Agent per campaign — LLM context never carries previous campaign history
+            # Progress calculation
+            pct = (i / total) * 100
+            avg_time = sum(campaign_times) / len(campaign_times) if campaign_times else 0
+            eta_sec = avg_time * (total - i) if campaign_times else 0
+            eta_str = f"{eta_sec/60:.0f}m" if eta_sec > 0 else "calculating..."
+
+            logger.info(
+                "[%d/%d] (%.0f%%) %s — store %s, $%s, %d slots | ETA: %s",
+                i, total, pct, campaign_name, store_id, min_subtotal, slot_count, eta_str,
+            )
+
+            # --- Run campaign agent ---
             campaign_task = get_task_description_campaign_for_subtotal_combo(combo)
             status = "Failed"
             try:
@@ -673,23 +756,72 @@ async def run_reports_then_analysis_then_campaign(
                     elif hasattr(history, "final_result"):
                         val = history.final_result
                         completed_ok = bool(val() if callable(val) else val) if val is not None else False
-                if completed_ok:
+
+                # Check for duplicate campaign
+                final_text = ""
+                if history is not None and hasattr(history, "final_result"):
+                    val = history.final_result
+                    final_text = str(val() if callable(val) else val) if val is not None else ""
+                duplicate_phrases = [
+                    "same as one of your live campaigns",
+                    "duplicate",
+                    "already exists",
+                    "campaign are the same",
+                ]
+                is_duplicate = any(p in final_text.lower() for p in duplicate_phrases)
+
+                if is_duplicate:
+                    status = "Skipped (duplicate)"
+                    stats["skipped"] += 1
+                elif completed_ok:
                     status = "Successful"
-                    push_to_slack(f"{campaign_name} — done")
+                    stats["successful"] += 1
                 else:
                     status = "Failed"
-                    push_to_slack(f"{campaign_name} — failed (agent stopped without completing)")
-                    logger.warning("Campaign %s: agent stopped without completing", campaign_name)
+                    stats["failed"] += 1
             except asyncio.TimeoutError:
                 status = "Failed"
-                logger.warning("Campaign %s timed out after %ss", campaign_name, AGENT_CAMPAIGN_TIMEOUT)
-                push_to_slack(f"{campaign_name} — timed out")
+                stats["timed_out"] += 1
+                stats["failed"] += 1
             except Exception as e:
                 status = "Failed"
-                logger.warning("Campaign %s failed: %s", campaign_name, e)
-                push_to_slack(f"{campaign_name} — failed: {e}")
+                stats["failed"] += 1
+                logger.warning("[%d/%d] %s error: %s", i, total, campaign_name, e)
 
-            # Write status live to Campaign Mappings sheet so reruns can skip Successful ones
+            # --- Timing ---
+            campaign_elapsed = time.time() - campaign_start
+            campaign_times.append(campaign_elapsed)
+
+            # --- Terminal log with result ---
+            status_icon = {"Successful": "OK", "Skipped (duplicate)": "SKIP", "Failed": "FAIL"}.get(status, "FAIL")
+            logger.info(
+                "[%d/%d] %s %s (%.0fs) | Running: %d ok, %d fail, %d skip, %d timeout",
+                i, total, status_icon, campaign_name, campaign_elapsed,
+                stats["successful"], stats["failed"], stats["skipped"], stats["timed_out"],
+            )
+
+            # --- Slack: per-campaign status + periodic progress ---
+            if status == "Successful":
+                push_to_slack(f"[{i}/{total}] {campaign_name} — done ({campaign_elapsed:.0f}s)")
+            elif status == "Skipped (duplicate)":
+                push_to_slack(f"[{i}/{total}] {campaign_name} — skipped (duplicate already live)")
+            elif "timed_out" in str(stats.get("_last_reason", "")) or campaign_elapsed >= AGENT_CAMPAIGN_TIMEOUT - 5:
+                push_to_slack(f"[{i}/{total}] {campaign_name} — timed out ({AGENT_CAMPAIGN_TIMEOUT}s limit)")
+            else:
+                push_to_slack(f"[{i}/{total}] {campaign_name} — failed ({campaign_elapsed:.0f}s)")
+
+            # Slack progress summary every 10 campaigns
+            if i % 10 == 0 or i == total:
+                elapsed_total = time.time() - phase2_start
+                remaining = total - i
+                eta_total = (elapsed_total / i) * remaining if i > 0 else 0
+                push_to_slack(
+                    f"*Progress: {i}/{total} ({pct:.0f}%)*\n"
+                    f"Results: {stats['successful']} ok | {stats['failed']} failed | {stats['skipped']} skipped | {stats['timed_out']} timed out\n"
+                    f"Avg: {sum(campaign_times)/len(campaign_times):.0f}s/campaign | Elapsed: {elapsed_total/60:.0f}m | ETA: {eta_total/60:.0f}m remaining"
+                )
+
+            # --- Write status to tracking ---
             if combined_path and Path(combined_path).is_file():
                 update_campaign_mapping_status(Path(combined_path), campaign_name, status)
 
@@ -703,9 +835,30 @@ async def run_reports_then_analysis_then_campaign(
                     max_discount="Always lowest",
                     status=status,
                 )
-            logger.info("DoorDash (browser-use): Campaign %s/%s done: %s [%s]", i, len(combos), campaign_name, status)
-            # Brief yield to let the event loop breathe; not a hard wait
+
             await asyncio.sleep(1)
+
+        # --- Final summary ---
+        total_elapsed = time.time() - phase2_start
+        success_rate = (stats["successful"] / total * 100) if total > 0 else 0
+        avg_campaign = sum(campaign_times) / len(campaign_times) if campaign_times else 0
+
+        logger.info("=" * 70)
+        logger.info("PHASE 2 COMPLETE")
+        logger.info("  Total:      %d campaigns in %.0f min (%.1f hrs)", total, total_elapsed / 60, total_elapsed / 3600)
+        logger.info("  Successful: %d (%.0f%%)", stats["successful"], success_rate)
+        logger.info("  Failed:     %d (timed out: %d)", stats["failed"], stats["timed_out"])
+        logger.info("  Skipped:    %d (duplicate)", stats["skipped"])
+        logger.info("  Avg time:   %.0fs per campaign", avg_campaign)
+        logger.info("  Est. cost:  $%.2f (@ $0.002/step)", total * avg_campaign / 6.8 * 0.002)  # rough estimate
+        logger.info("=" * 70)
+
+        push_to_slack(
+            f"*Phase 2 complete*\n"
+            f"Campaigns: {total} total | {stats['successful']} ok | {stats['failed']} failed | {stats['skipped']} skipped\n"
+            f"Success rate: {success_rate:.0f}% | Timeouts: {stats['timed_out']}\n"
+            f"Time: {total_elapsed/60:.0f} min ({total_elapsed/3600:.1f} hrs) | Avg: {avg_campaign:.0f}s/campaign"
+        )
 
     else:
         logger.warning(

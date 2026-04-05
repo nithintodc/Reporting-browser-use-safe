@@ -26,7 +26,13 @@ if ! python -c "import browser_use" 2>/dev/null; then
   pip install -r requirements.txt
 fi
 
-# 4. Check .env exists
+# 4. Add marketing_analysis module to PYTHONPATH (lives in sibling project)
+MARKETING_MODULE_DIR="$HOME/Desktop/DD-automate-app-llm/analysis-app/app"
+if [[ -d "$MARKETING_MODULE_DIR" ]]; then
+  export PYTHONPATH="${MARKETING_MODULE_DIR}:${PYTHONPATH:-}"
+fi
+
+# 5. Check .env exists
 if [[ ! -f .env ]]; then
   echo "Warning: .env not found. Copy .env.example to .env and set credentials."
   echo "  cp .env.example .env"
@@ -35,7 +41,7 @@ if [[ ! -f .env ]]; then
   [[ $REPLY =~ ^[Yy]$ ]] || exit 1
 fi
 
-# 5. Run
+# 6. Run
 if [[ "${1:-}" == "install" ]]; then
   echo "Install complete. Run ./run.sh to start the app."
   exit 0
